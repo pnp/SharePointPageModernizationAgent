@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { post as restPost } from '../sharepoint/rest-client.js';
+import { post as restPost, SharePointHttpError } from '../sharepoint/rest-client.js';
 import { canvasLayoutToCanvasContent1 } from '../sharepoint/canvas-converter.js';
 import { titleAreaToLayoutWebpartsContent } from '../sharepoint/title-area.js';
 import type { CanvasLayout } from '../sharepoint/canvas-converter.js';
@@ -64,9 +64,9 @@ export function registerUpdatePageTool(server: McpServer): void {
             saveBody,
           );
         } catch (saveError: unknown) {
-          const saveMsg = saveError instanceof Error ? saveError.message : String(saveError);
-          // Auto-retry on 409 editing session conflicts by discarding the checkout first
-          if (saveMsg.includes('409') || saveMsg.includes('editing session')) {
+          // Only an HTTP conflict should trigger checkout recovery, not a socket address containing 409.
+          if (saveError instanceof SharePointHttpError &&
+              (saveError.status === 409 || saveError.message.includes('editing session'))) {
             logger.info('SavePage got 409 conflict, discarding checkout and retrying', { pageId });
             warnings.push('Page had an active editing session. Discarded checkout and retried.');
             try {
