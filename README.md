@@ -165,12 +165,6 @@ If matching page-understanding JSON already exists for discovered pages, the age
 - **Be specific with URLs** — paste the full classic page or site URL.
 - **Re-run refinement** if a page isn't close enough, e.g. *"the layout is off, please compare and refine that page again."*
 
-### Troubleshooting `create_modern_page`
-
-The tool's `error` and the MCP server log identify the failing POST. `/_api/contextinfo` requests a form digest **before** creating the page. `/_api/sitepages/pages` creates it, and `SavePage` writes its content. If creation or saving loses the connection, check Site Pages for an existing draft before trying again.
-
-`no HTTP response` means Node's `fetch` failed before it received a response. Check the underlying code: `ENOTFOUND` indicates DNS resolution failed, certificate errors point to TLS trust, and `ECONNRESET` or `UND_ERR_SOCKET` indicate a connection was interrupted. Compare the MCP process's DNS, proxy settings and trusted certificates with the client that succeeded; a browser or standalone request can use different settings. If an HTTP status is present, check that response instead (for example, `407` indicates proxy authentication is required).
-
 ---
 
 ## License
