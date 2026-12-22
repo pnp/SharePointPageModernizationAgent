@@ -23,6 +23,90 @@ export function fetchOptionsFor(url: string): { dispatcher?: Agent } {
   }
 }
 
+export class SharePointHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+function safeDetail(message: string): string {
+  return message
+    .replace(/https?:\/\/\S+/gi, '[URL]')
+    .replace(/\b(?:FedAuth|rtFa|Cookie|Authorization|X-RequestDigest|FormDigestValue)["']?\s*[:=].*/gis, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .slice(0, 512);
+}
+
+function httpErrorDetail(text: string, statusText: string): string {
+  const body = text.trim();
+  if (body.startsWith('{')) {
+    try {
+      const json = JSON.parse(body) as { error?: { message?: string | { value?: string } } };
+      const message = json.error?.message;
+      const value = typeof message === 'string' ? message : message?.value;
+      if (typeof value === 'string') return safeDetail(value);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    return safeDetail(statusText);
+  }
+  return safeDetail(body && !body.startsWith('<') ? body : statusText);
+}
+
+// Node fetch wraps the useful network error in cause, sometimes with one error per address.
+function describeFetchFailure(error: unknown): string {
+  const details = new Set<string>();
+  const seen = new Set<unknown>();
+  function visit(err: unknown): void {
+    if (err == null || seen.has(err) || seen.size >= 8) return;
+    seen.add(err);
+    if (typeof err === 'string') details.add(safeDetail(err));
+    if (typeof err !== 'object') return;
+
+    const code = 'code' in err && typeof err.code === 'string' ? err.code : '';
+    const message = 'message' in err && typeof err.message === 'string' ? err.message : '';
+    const detail = [code, message].filter(Boolean).join(': ');
+    if (detail) details.add(safeDetail(detail));
+    if ('cause' in err) visit(err.cause);
+    if (err instanceof AggregateError) err.errors.slice(0, 8).forEach(visit);
+  }
+  visit(error);
+  return [...details].join(' -> ') || 'Unknown transport error';
+}
+
+async function postJson<T>(url: string, cookies: string, payload?: { digest: string; body: unknown }): Promise<T> {
+  const { origin, pathname } = new URL(url);
+  const endpoint = `${origin}${pathname}`;
+  const headers: Record<string, string> = { Cookie: cookies, Accept: ACCEPT_VERBOSE };
+  if (payload) {
+    headers['Content-Type'] = CONTENT_TYPE_VERBOSE;
+    headers['X-RequestDigest'] = payload.digest;
+  }
+  const body = payload ? JSON.stringify(payload.body) : undefined;
+  logger.info(payload ? 'SP REST POST' : 'SP REST POST contextinfo', { url: endpoint });
+
+  let res: Response | undefined;
+  let text: string;
+  try {
+    res = await fetch(url, { method: 'POST', headers, body, ...fetchOptionsFor(url) });
+    text = await res.text();
+  } catch (cause) {
+    const stage = res ? `HTTP ${res.status}, reading response` : 'no HTTP response';
+    throw new Error(`SP REST POST ${endpoint} failed (${stage}): ${describeFetchFailure(cause)}`, { cause });
+  }
+
+  if (!res.ok) {
+    const detail = httpErrorDetail(text, res.statusText);
+    const message = `SP REST POST ${endpoint} failed (HTTP ${res.status})`;
+    throw new SharePointHttpError(res.status, detail ? `${message}: ${detail}` : message);
+  }
+  try {
+    return (text ? JSON.parse(text) : {}) as T;
+  } catch (cause) {
+    throw new Error(`SP REST POST ${endpoint} returned invalid JSON (HTTP ${res.status})`, { cause });
+  }
+}
+
 // ── Form digest cache ──
 
 interface DigestEntry {
@@ -41,23 +125,9 @@ export async function getFormDigest(siteUrl: string): Promise<string> {
   const cookies = await getSharePointCookies(siteUrl);
   const url = `${key}/_api/contextinfo`;
 
-  logger.info('SP REST POST contextinfo', { url });
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Cookie: cookies,
-      Accept: ACCEPT_VERBOSE,
-      'Content-Length': '0',
-    },
-    ...fetchOptionsFor(url),
-  });
-
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Form digest request failed (${res.status}): ${body}`);
-  }
-
-  const json = await res.json() as { d?: { GetContextWebInformation?: { FormDigestValue?: string; FormDigestTimeoutSeconds?: number } } };
+  const json = await postJson<{
+    d?: { GetContextWebInformation?: { FormDigestValue?: string; FormDigestTimeoutSeconds?: number } };
+  }>(url, cookies);
   const info = json.d?.GetContextWebInformation;
   const digest = info?.FormDigestValue;
   if (!digest) throw new Error('No FormDigestValue in contextinfo response');
@@ -98,26 +168,7 @@ export async function post<T = unknown>(siteUrl: string, apiPath: string, body: 
   const digest = await getFormDigest(siteUrl);
   const url = `${siteUrl.replace(/\/$/, '')}/_api/${apiPath.replace(/^\//, '')}`;
 
-  logger.info('SP REST POST', { url });
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Cookie: cookies,
-      Accept: ACCEPT_VERBOSE,
-      'Content-Type': CONTENT_TYPE_VERBOSE,
-      'X-RequestDigest': digest,
-    },
-    body: JSON.stringify(body),
-    ...fetchOptionsFor(url),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`SP REST POST ${url} failed (${res.status}): ${text}`);
-  }
-
-  const text = await res.text();
-  return text ? (JSON.parse(text) as T) : ({} as T);
+  return postJson<T>(url, cookies, { digest, body });
 }
 
 /** POST with X-HTTP-Method: MERGE for updating existing items. */
